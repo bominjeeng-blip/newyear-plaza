@@ -1,4 +1,4 @@
-// 새해 카운트다운 광장 서버: 페이지를 보내고, 접속자끼리 위치·채팅·폭죽을 전달한다.
+// 새해 카운트다운 광장 서버: 페이지를 보내고, 접속자끼리 위치·눈싸움·풍등·폭죽을 전달한다.
 const http = require('http'), fs = require('fs'), path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
@@ -26,8 +26,8 @@ const num = (v, a, b) => Number.isFinite(v) ? Math.max(a, Math.min(b, v)) : null
 const round = v => Math.round(v * 100) / 100;
 
 // ---------- 광장 ----------
-const people = new Map(), log = [], slots = [0, 0, 0];
-let nextId = 1, frozen = false;
+const people = new Map(), lamps = [], slots = [0, 0, 0];
+let nextId = 1;
 const sha = v => crypto.createHash('sha256').update(v).digest();
 const send = (ws, m) => { if (ws.readyState === 1 && ws.bufferedAmount < 262144) ws.send(typeof m === 'string' ? m : JSON.stringify(m)); };
 const all = (m, except) => { const s = JSON.stringify(m); for (const c of wss.clients) if (c !== except && c.ready) send(c, s); };
@@ -41,7 +41,7 @@ const on = {
     ws.ready = true;
     const spec = people.size >= MAX;
     if (!spec) ws.p = { id: nextId++, name: mask(clean(m.name, 10)) || '손님', c: num(m.c, 0, 5) | 0, x: num(m.x, -55, 55) ?? 0, y: 0, z: num(m.z, -55, 55) ?? 18, d: 3.14 };
-    send(ws, { t: 'welcome', id: ws.p?.id, spec, target: TARGET, frozen, log, people: [...people.values()] });
+    send(ws, { t: 'welcome', id: ws.p?.id, spec, target: TARGET, lamps: lamps.filter(l => Date.now() - l.at < 165000), people: [...people.values()] });
     if (ws.p) { people.set(ws.p.id, ws.p); all({ t: 'in', p: ws.p }, ws); }
     count();
   },
@@ -50,12 +50,19 @@ const on = {
     if (!ws.p || x === null || y === null || z === null || d === null) return;
     Object.assign(ws.p, { x: round(x), y: round(y), z: round(z), d: round(d) }); ws.p.moved = true;
   },
-  chat(ws, m) {
-    const s = mask(clean(m.s, 60));
-    if (!ws.p || !s || !pass(ws, 'chat', 1900)) return;
-    if (frozen && !ws.admin) return send(ws, { t: 'no', why: '지금은 채팅이 잠겨 있어요.' });
-    const e = { t: 'chat', id: ws.p.id, name: ws.p.name, s };
-    log.push(e); if (log.length > 30) log.shift();
+  // 눈싸움: 던진 눈과 맞은 사람을 그대로 알린다
+  snow(ws, m) {
+    const g = { t: 'snow', id: ws.p?.id, x: num(m.x, -60, 60), y: num(m.y, 0, 6), z: num(m.z, -60, 60), tx: num(m.tx, -90, 90), ty: num(m.ty, 0, 6), tz: num(m.tz, -90, 90) };
+    if (!ws.p || Object.values(g).includes(null) || !pass(ws, 'snow', 450)) return;
+    all(g, ws);
+  },
+  hit(ws, m) { if (ws.p && Number.isInteger(m.by) && pass(ws, 'hit', 150)) all({ t: 'hit', id: ws.p.id, by: m.by }, ws); },
+  // 소원 풍등: 최근 40개를 170초 동안 기억해서 늦게 온 사람에게도 보여준다
+  wish(ws, m) {
+    const s = mask(clean(m.s, 20)), x = num(m.x, -60, 60), z = num(m.z, -60, 60);
+    if (!ws.p || !s || x === null || z === null || !pass(ws, 'wish', 11000)) return;
+    const e = { t: 'wish', id: ws.p.id, n: ws.p.name, s, x: round(x), z: round(z), at: Date.now() };
+    lamps.push(e); if (lamps.length > 40) lamps.shift();
     all(e);
   },
   emote(ws, m) { if (ws.p && Number.isInteger(m.i) && m.i >= 0 && m.i < 8 && pass(ws, 'emote', 450)) all({ t: 'emote', id: ws.p.id, i: m.i }, ws); },
@@ -78,8 +85,7 @@ const on = {
     const l = TARGET - Date.now();
     if (m.c === 'preview' && (l > 180000 || l < -SHOW)) all({ t: 'preview', at: Date.now() + 13000 });
     if (m.c === 'notice') { const s = clean(m.s, 60); if (s) all({ t: 'notice', s }); }
-    if (m.c === 'freeze') { frozen = !!m.on; all({ t: 'freeze', on: frozen }); }
-    if (m.c === 'clear') { log.length = 0; all({ t: 'clear' }); }
+    if (m.c === 'clear') { lamps.length = 0; all({ t: 'clearLamps' }); }
     if (m.c === 'kick') for (const c of wss.clients) if (c.p && c.p.id === m.id && c !== ws) { send(c, { t: 'kicked' }); c.close(1000); }
   },
   text(ws, m) {
