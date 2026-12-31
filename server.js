@@ -1,0 +1,97 @@
+// 새해 카운트다운 광장 서버: 페이지를 보내고, 접속자끼리 위치·채팅·폭죽을 전달한다.
+const http = require('http'), fs = require('fs'), path = require('path');
+const { WebSocketServer } = require('ws');
+
+const TARGET = Date.parse(process.env.TARGET || '2027-01-01T00:00:00+09:00'); // TARGET은 시험할 때만 넣는다
+const SHOW = 60000, MAX = 100, SOCKETS = 300;
+const page = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8').replace('<html lang="ko">', '<html lang="ko" data-net>');
+
+const server = http.createServer((q, r) => {
+  const p = q.url.split('?')[0];
+  if (p === '/health') { r.writeHead(200); return r.end('ok'); }
+  if (p !== '/' && p !== '/index.html') { r.writeHead(404); return r.end(); }
+  r.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+  r.end(page);
+});
+const wss = new WebSocketServer({ server, maxPayload: 1024, perMessageDeflate: false });
+
+// ---------- 검사 ----------
+const BAD = ['씨발', '시발', '씨빨', '씹', 'ㅅㅂ', 'ㅆㅂ', '병신', 'ㅂㅅ', 'ㅄ', '새끼', 'ㅅㄲ', '좆', '지랄', 'ㅈㄹ', '느금', '니애미', '엠창', '창녀', '꺼져', 'fuck', 'shit', 'bitch', 'nigg'];
+const BADRE = new RegExp(BAD.map(w => [...w].join('[.,~!@_*^1-]*')).join('|'), 'gi');
+const clean = (s, n) => typeof s === 'string' ? [...s.replace(/[\p{C}\s]+/gu, ' ').trim()].slice(0, n).join('') : '';
+const mask = s => s.replace(BADRE, m => '♥'.repeat([...m].length));
+const num = (v, a, b) => Number.isFinite(v) ? Math.max(a, Math.min(b, v)) : null;
+const round = v => Math.round(v * 100) / 100;
+
+// ---------- 광장 ----------
+const people = new Map(), log = [], slots = [0, 0, 0];
+let nextId = 1;
+const send = (ws, m) => { if (ws.readyState === 1 && ws.bufferedAmount < 262144) ws.send(typeof m === 'string' ? m : JSON.stringify(m)); };
+const all = (m, except) => { const s = JSON.stringify(m); for (const c of wss.clients) if (c !== except && c.ready) send(c, s); };
+const count = () => all({ t: 'count', n: people.size });
+const pass = (ws, k, gap) => { const n = Date.now(); if (n - (ws.last[k] || 0) < gap) return false; ws.last[k] = n; return true; };
+
+const on = {
+  time(ws, m) { send(ws, { t: 'time', a: num(m.a, 0, 1e15), s: Date.now() }); },
+  join(ws, m) {
+    if (ws.ready) return;
+    ws.ready = true;
+    const spec = people.size >= MAX;
+    if (!spec) ws.p = { id: nextId++, name: mask(clean(m.name, 10)) || '손님', c: num(m.c, 0, 5) | 0, x: num(m.x, -55, 55) ?? 0, y: 0, z: num(m.z, -55, 55) ?? 18, d: 3.14 };
+    send(ws, { t: 'welcome', id: ws.p?.id, spec, target: TARGET, log, people: [...people.values()] });
+    if (ws.p) { people.set(ws.p.id, ws.p); all({ t: 'in', p: ws.p }, ws); }
+    count();
+  },
+  move(ws, m) {
+    const x = num(m.x, -55, 55), y = num(m.y, 0, 3), z = num(m.z, -55, 55), d = num(m.d, -7, 7);
+    if (!ws.p || x === null || y === null || z === null || d === null) return;
+    Object.assign(ws.p, { x: round(x), y: round(y), z: round(z), d: round(d) }); ws.p.moved = true;
+  },
+  chat(ws, m) {
+    const s = mask(clean(m.s, 60));
+    if (!ws.p || !s || !pass(ws, 'chat', 1900)) return;
+    const e = { t: 'chat', id: ws.p.id, name: ws.p.name, s };
+    log.push(e); if (log.length > 30) log.shift();
+    all(e);
+  },
+  emote(ws, m) { if (ws.p && Number.isInteger(m.i) && m.i >= 0 && m.i < 8 && pass(ws, 'emote', 450)) all({ t: 'emote', id: ws.p.id, i: m.i }, ws); },
+  fire(ws, m) {
+    const l = TARGET - Date.now(), f = m.f || {};
+    if (!ws.p || (l <= 60000 && l > -SHOW) || !pass(ws, 'fire', 900)) return;
+    const g = { x: num(f.x, -110, 110), z: num(f.z, -110, 110), h: num(f.h, 12, 36), kind: num(f.kind, 0, 3) | 0, hue: num(f.hue, 0, 1), size: l > 0 ? .5 : .95, seed: num(f.seed, 0, 1e9) | 0 };
+    if (g.x === null || g.z === null || g.h === null || g.hue === null) return;
+    all({ t: 'fire', id: ws.p.id, f: g }, ws);
+  },
+  text(ws, m) {
+    const now = Date.now(), s = clean(m.s, 8), x = num(m.x, -110, 110), z = num(m.z, -110, 110);
+    if (!ws.p || !s || x === null || z === null || now < TARGET + SHOW) return;
+    if (mask(s) !== s) return send(ws, { t: 'no', why: '그 글은 쏠 수 없어요. 다르게 적어 주세요.' });
+    const i = slots.indexOf(Math.min(...slots)), at = Math.max(now + 150, slots[i]);
+    if (at - now > 30000) return send(ws, { t: 'no', why: '기다리는 글이 많아요. 잠시 뒤에 다시 쏴 주세요.' });
+    if (!pass(ws, 'text', 4800)) return;
+    slots[i] = at + 5000;
+    all({ t: 'text', id: ws.p.id, s, x, z, i, hue: Math.random(), at });
+  },
+};
+
+wss.on('connection', ws => {
+  if (wss.clients.size > SOCKETS) return ws.close(1013);
+  ws.alive = true; ws.last = {}; ws.n = 0;
+  ws.on('pong', () => ws.alive = true);
+  ws.on('error', () => {});
+  ws.on('message', b => {
+    if (++ws.n > 60) return ws.terminate(); // 1초에 60개를 넘으면 끊는다
+    let m; try { m = JSON.parse(b); } catch { return; }
+    if (m && Object.hasOwn(on, m.t)) on[m.t](ws, m);
+  });
+  ws.on('close', () => { if (ws.p) { people.delete(ws.p.id); all({ t: 'out', id: ws.p.id }); count(); } });
+});
+setInterval(() => {
+  const a = [];
+  for (const p of people.values()) if (p.moved) { p.moved = undefined; a.push([p.id, p.x, p.y, p.z, p.d]); }
+  if (a.length) all({ t: 'state', a });
+}, 100);
+setInterval(() => { for (const c of wss.clients) c.n = 0; }, 1000);
+setInterval(() => { for (const c of wss.clients) { if (!c.alive) { c.terminate(); continue; } c.alive = false; c.ping(); } }, 15000);
+
+server.listen(process.env.PORT || 3000, () => console.log('광장이 열렸습니다. 포트 ' + server.address().port));
