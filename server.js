@@ -84,6 +84,7 @@ const on = {
     if (!ws.admin) return;
     const l = TARGET - Date.now();
     if (m.c === 'preview' && (l > 180000 || l < -SHOW)) all({ t: 'preview', at: Date.now() + 13000 });
+    if (m.c === 'previewEnd') all({ t: 'preview' });
     if (m.c === 'notice') { const s = clean(m.s, 60); if (s) all({ t: 'notice', s }); }
     if (m.c === 'clear') { lamps.length = 0; all({ t: 'clearLamps' }); }
     if (m.c === 'kick') for (const c of wss.clients) if (c.p && c.p.id === m.id && c !== ws) { send(c, { t: 'kicked' }); c.close(1000); }
