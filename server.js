@@ -26,11 +26,19 @@ const num = (v, a, b) => Number.isFinite(v) ? Math.max(a, Math.min(b, v)) : null
 const round = v => Math.round(v * 100) / 100;
 
 // ---------- 광장 ----------
-const people = new Map(), lamps = [], slots = [0, 0, 0];
+const people = new Map(), lamps = [];
 let nextId = 1;
 const sha = v => crypto.createHash('sha256').update(v).digest();
 const send = (ws, m) => { if (ws.readyState === 1 && ws.bufferedAmount < 262144) ws.send(typeof m === 'string' ? m : JSON.stringify(m)); };
 const all = (m, except) => { const s = JSON.stringify(m); for (const c of wss.clients) if (c !== except && c.ready) send(c, s); };
+// 글자 폭죽: 관리자가 통과시킨 것을 5초에 하나씩 모두에게 터뜨린다
+const pend = [], line = []; let nextK = 1, nextAt = 0;
+const tellPend = () => { for (const c of wss.clients) if (c.admin) send(c, { t: 'pend', list: pend }); };
+setInterval(() => {
+  const now = Date.now(); if (!line.length || now < nextAt) return;
+  const e = line.shift(); nextAt = now + 5000;
+  all({ t: 'text', id: e.id, n: e.n, s: e.s, x: 0, z: -26, i: 0, hue: Math.random(), at: now + 200 });
+}, 200);
 const count = () => all({ t: 'count', n: people.size });
 const pass = (ws, k, gap) => { const n = Date.now(); if (n - (ws.last[k] || 0) < gap) return false; ws.last[k] = n; return true; };
 
@@ -76,7 +84,7 @@ const on = {
   admin(ws, m) {
     if (!pass(ws, 'admin', 1000)) return send(ws, { t: 'admin', ok: false, why: '잠시 뒤에 다시 해주세요.' });
     if (ADMIN_KEY.length < 6) return send(ws, { t: 'admin', ok: false, why: '서버에 관리자 암호(ADMIN_KEY, 6자 이상)가 아직 없어요.' });
-    if (typeof m.k === 'string' && crypto.timingSafeEqual(sha(m.k), sha(ADMIN_KEY))) { ws.admin = true; return send(ws, { t: 'admin', ok: true }); }
+    if (typeof m.k === 'string' && crypto.timingSafeEqual(sha(m.k), sha(ADMIN_KEY))) { ws.admin = true; send(ws, { t: 'admin', ok: true }); return tellPend(); }
     ws.bad = (ws.bad || 0) + 1; send(ws, { t: 'admin', ok: false, why: '암호가 맞지 않아요.' });
     if (ws.bad >= 5) ws.close(1008);
   },
@@ -84,6 +92,8 @@ const on = {
     if (!ws.admin) return;
     const l = TARGET - Date.now();
     if (m.c === 'preview' && (l > 180000 || l < -SHOW)) all({ t: 'preview', at: Date.now() + 13000 });
+    if (m.c === 'ok' || m.c === 'del') { const i = pend.findIndex(p => p.k === m.k); if (i >= 0) { const [e] = pend.splice(i, 1); if (m.c === 'ok') line.push(e); tellPend(); } }
+    if (m.c === 'okAll') { line.push(...pend.splice(0)); tellPend(); }
     if (m.c === 'previewEnd') all({ t: 'preview' });
     if (m.c === 'notice') { const s = clean(m.s, 60); if (s) all({ t: 'notice', s }); }
     if (m.c === 'clear') { lamps.length = 0; all({ t: 'clearLamps' }); }
@@ -93,11 +103,11 @@ const on = {
     const now = Date.now(), s = clean(m.s, 8), x = num(m.x, -110, 110), z = num(m.z, -110, 110);
     if (!ws.p || !s || x === null || z === null || now < TARGET + SHOW) return;
     if (mask(s) !== s) return send(ws, { t: 'no', why: '그 글은 쏠 수 없어요. 다르게 적어 주세요.' });
-    const i = slots.indexOf(Math.min(...slots)), at = Math.max(now + 150, slots[i]);
-    if (at - now > 30000) return send(ws, { t: 'no', why: '기다리는 글이 많아요. 잠시 뒤에 다시 쏴 주세요.' });
+    if (pend.length >= 80 || pend.filter(p => p.id === ws.p.id).length >= 3) return send(ws, { t: 'no', why: '앞에 보낸 글이 터진 뒤에 다시 보내 주세요.' });
     if (!pass(ws, 'text', 4800)) return;
-    slots[i] = at + 5000;
-    all({ t: 'text', id: ws.p.id, s, x, z, i, hue: Math.random(), at });
+    const e = { k: nextK++, id: ws.p.id, n: ws.p.name, s };
+    if (ADMIN_KEY.length < 6) return void line.push(e); // 관리자 암호가 없으면 확인 없이 차례대로 터진다
+    pend.push(e); send(ws, { t: 'queued' }); tellPend();
   },
 };
 
