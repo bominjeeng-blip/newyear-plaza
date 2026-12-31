@@ -1,8 +1,10 @@
 // 새해 카운트다운 광장 서버: 페이지를 보내고, 접속자끼리 위치·채팅·폭죽을 전달한다.
 const http = require('http'), fs = require('fs'), path = require('path');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const TARGET = Date.parse(process.env.TARGET || '2027-01-01T00:00:00+09:00'); // TARGET은 시험할 때만 넣는다
+const ADMIN_KEY = process.env.ADMIN_KEY || ''; // 관리자 암호. 코드에 적지 말고 Render의 환경 변수에만 넣는다
 const SHOW = 60000, MAX = 100, SOCKETS = 300;
 const page = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8').replace('<html lang="ko">', '<html lang="ko" data-net>');
 
@@ -25,7 +27,8 @@ const round = v => Math.round(v * 100) / 100;
 
 // ---------- 광장 ----------
 const people = new Map(), log = [], slots = [0, 0, 0];
-let nextId = 1;
+let nextId = 1, frozen = false;
+const sha = v => crypto.createHash('sha256').update(v).digest();
 const send = (ws, m) => { if (ws.readyState === 1 && ws.bufferedAmount < 262144) ws.send(typeof m === 'string' ? m : JSON.stringify(m)); };
 const all = (m, except) => { const s = JSON.stringify(m); for (const c of wss.clients) if (c !== except && c.ready) send(c, s); };
 const count = () => all({ t: 'count', n: people.size });
@@ -38,7 +41,7 @@ const on = {
     ws.ready = true;
     const spec = people.size >= MAX;
     if (!spec) ws.p = { id: nextId++, name: mask(clean(m.name, 10)) || '손님', c: num(m.c, 0, 5) | 0, x: num(m.x, -55, 55) ?? 0, y: 0, z: num(m.z, -55, 55) ?? 18, d: 3.14 };
-    send(ws, { t: 'welcome', id: ws.p?.id, spec, target: TARGET, log, people: [...people.values()] });
+    send(ws, { t: 'welcome', id: ws.p?.id, spec, target: TARGET, frozen, log, people: [...people.values()] });
     if (ws.p) { people.set(ws.p.id, ws.p); all({ t: 'in', p: ws.p }, ws); }
     count();
   },
@@ -50,6 +53,7 @@ const on = {
   chat(ws, m) {
     const s = mask(clean(m.s, 60));
     if (!ws.p || !s || !pass(ws, 'chat', 1900)) return;
+    if (frozen && !ws.admin) return send(ws, { t: 'no', why: '지금은 채팅이 잠겨 있어요.' });
     const e = { t: 'chat', id: ws.p.id, name: ws.p.name, s };
     log.push(e); if (log.length > 30) log.shift();
     all(e);
@@ -57,10 +61,26 @@ const on = {
   emote(ws, m) { if (ws.p && Number.isInteger(m.i) && m.i >= 0 && m.i < 8 && pass(ws, 'emote', 450)) all({ t: 'emote', id: ws.p.id, i: m.i }, ws); },
   fire(ws, m) {
     const l = TARGET - Date.now(), f = m.f || {};
-    if (!ws.p || (l <= 60000 && l > -SHOW) || !pass(ws, 'fire', 900)) return;
+    if (!ws.p || (l > 0 && !ws.admin) || (l <= 60000 && l > -SHOW) || !pass(ws, 'fire', 900)) return;
     const g = { x: num(f.x, -110, 110), z: num(f.z, -110, 110), h: num(f.h, 12, 36), kind: num(f.kind, 0, 3) | 0, hue: num(f.hue, 0, 1), size: l > 0 ? .5 : .95, seed: num(f.seed, 0, 1e9) | 0 };
     if (g.x === null || g.z === null || g.h === null || g.hue === null) return;
     all({ t: 'fire', id: ws.p.id, f: g }, ws);
+  },
+  admin(ws, m) {
+    if (!pass(ws, 'admin', 1000)) return send(ws, { t: 'admin', ok: false, why: '잠시 뒤에 다시 해주세요.' });
+    if (ADMIN_KEY.length < 6) return send(ws, { t: 'admin', ok: false, why: '서버에 관리자 암호(ADMIN_KEY, 6자 이상)가 아직 없어요.' });
+    if (typeof m.k === 'string' && crypto.timingSafeEqual(sha(m.k), sha(ADMIN_KEY))) { ws.admin = true; return send(ws, { t: 'admin', ok: true }); }
+    ws.bad = (ws.bad || 0) + 1; send(ws, { t: 'admin', ok: false, why: '암호가 맞지 않아요.' });
+    if (ws.bad >= 5) ws.close(1008);
+  },
+  cmd(ws, m) {
+    if (!ws.admin) return;
+    const l = TARGET - Date.now();
+    if (m.c === 'preview' && (l > 180000 || l < -SHOW)) all({ t: 'preview', at: Date.now() + 13000 });
+    if (m.c === 'notice') { const s = clean(m.s, 60); if (s) all({ t: 'notice', s }); }
+    if (m.c === 'freeze') { frozen = !!m.on; all({ t: 'freeze', on: frozen }); }
+    if (m.c === 'clear') { log.length = 0; all({ t: 'clear' }); }
+    if (m.c === 'kick') for (const c of wss.clients) if (c.p && c.p.id === m.id && c !== ws) { send(c, { t: 'kicked' }); c.close(1000); }
   },
   text(ws, m) {
     const now = Date.now(), s = clean(m.s, 8), x = num(m.x, -110, 110), z = num(m.z, -110, 110);
